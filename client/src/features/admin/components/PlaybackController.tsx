@@ -23,6 +23,7 @@ export function PlaybackController({
   onGoToSearch,
   togglePlayback,
   onRemoveTrack,
+  onReorderTrack,
   removingTrackId,
 }: PlaybackControllerProps) {
   const [playback, sendPlayback] = useMachine(playbackMachine);
@@ -60,18 +61,12 @@ export function PlaybackController({
   // the end-of-track poll can read "ended" for a track that is already gone and
   // advance a second time — skipping a song and draining the queue.
   const loadedTrackIdRef = useRef<string | null>(null);
-  // Consecutive failed resolves for the current track, so an unplayable one is
-  // skipped instead of stopping the room for good.
+  // Consecutive failed resolves for the current track, used to space out retries.
   const resolveFailuresRef = useRef(0);
   const lastResolveAtRef = useRef(0);
   // Pending "the host paused" report, so a transient pause can be ignored.
   const pauseReportRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recoveryRef = useRef(false);
-  // When the track was first seen sitting at its end with no advance landing.
-  const stuckSinceRef = useRef(0);
-  // Longer than the room's ack timeout, so a retry never races an advance that is
-  // merely slow.
-  const RETRY_ADVANCE_MS = 15_000;
   // Last observed playback position, for the stall watchdog.
   const lastProgressRef = useRef({ at: 0, seenAt: Date.now() });
 
@@ -494,6 +489,9 @@ export function PlaybackController({
 
   const handleTrackEnd = useCallback(() => {
     if (playback.matches("transitioning")) return;
+    // The previous track's `ended` can arrive after the next one is already in
+    // `nowPlaying`. Acting on it advances a second time and skips a song.
+    if (loadedTrackIdRef.current !== nowPlaying?.id) return;
     if (endedTrackRef.current === nowPlaying?.id) return;
     advanceTrack();
   }, [advanceTrack, playback, nowPlaying?.id]);
@@ -502,12 +500,10 @@ export function PlaybackController({
   // room silent on the last frame. Poll the player state so the queue advances
   // anyway; `endedTrackRef` keeps this from racing YouTube's own event.
   //
-  // The poll also retries an advance that was lost. `transitioning` has no
-  // timeout in the machine, and `endedTrackRef` blocks a second attempt for the
-  // same track, so a dropped ack wedged the room on the last frame until the page
-  // was reloaded — the "it stops at the end" the host sees. An advance that has
-  // not landed well past the ack timeout is retried, which is safe because the
-  // track is verifiably at its end.
+  // There is deliberately no forced retry here. If the acknowledgement is lost,
+  // the server's `now_playing_updated` broadcast still arrives and moves the
+  // player machine back to `playing`. Calling advance again on a timer used to
+  // skip a song whenever a reply was merely slow.
   useEffect(() => {
     const timer = setInterval(() => {
       if (!isPlayingRef.current) return;
@@ -520,27 +516,10 @@ export function PlaybackController({
       const duration = player.getDuration();
       const atEnd =
         state === 0 || (state === 1 && duration > 0 && player.getCurrentTime() >= duration - 0.75);
-
-      if (!atEnd) {
-        stuckSinceRef.current = 0;
-        return;
-      }
-
-      const stuck = playback.matches("transitioning") || playback.matches("error");
-      if (!stuck) {
-        stuckSinceRef.current = 0;
-        handleTrackEnd();
-        return;
-      }
-
-      // Already advancing: give it longer than any ack can take before retrying.
-      if (!stuckSinceRef.current) stuckSinceRef.current = Date.now();
-      if (Date.now() - stuckSinceRef.current < RETRY_ADVANCE_MS) return;
-      stuckSinceRef.current = 0;
-      advanceTrack();
+      if (atEnd) handleTrackEnd();
     }, 3000);
     return () => clearInterval(timer);
-  }, [activePlayer, advanceTrack, handleTrackEnd, playback, nowPlaying?.id]);
+  }, [activePlayer, handleTrackEnd, nowPlaying?.id]);
 
   /**
    * The watchdog. A stream that has been refused, or a page that slept, leaves
@@ -713,7 +692,12 @@ export function PlaybackController({
             }}
             onEnd={handleTrackEnd}
             onPlay={() => handlePlayerPlay(playerRefA)}
-            onPause={() => handlePlayerPause(playerRefA)}
+            onPause={() => {
+              // The iframe reports a pause as its video ends on some browsers.
+              // That is an advance, not the host stopping the room.
+              if (playerRefA.current?.getPlayerState() === 0) return;
+              handlePlayerPause(playerRefA);
+            }}
           />
         </div>
       ) : null}
@@ -751,6 +735,7 @@ export function PlaybackController({
         onSeek={handleSeek}
         onGoToSearch={onGoToSearch}
         onRemoveTrack={onRemoveTrack}
+        onReorderTrack={onReorderTrack}
         removingTrackId={removingTrackId}
       />
 

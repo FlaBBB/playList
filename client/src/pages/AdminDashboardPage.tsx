@@ -54,6 +54,7 @@ export function AdminDashboardPage() {
     togglePlayback,
     handleApprove,
     handleDelete,
+    handleReorderTrack,
     startEditing,
     handleSaveEdit,
     handleAddSong,
@@ -147,6 +148,7 @@ export function AdminDashboardPage() {
             togglePlayback={togglePlayback}
             onGoToSearch={() => setActiveTab("search")}
             onRemoveTrack={handleDelete}
+            onReorderTrack={handleReorderTrack}
             removingTrackId={processingId}
           />
         </div>

@@ -117,7 +117,10 @@ export const playbackMachine = setup({
     error: {
       on: {
         PLAY: { target: "playing", actions: "clearError" },
-        TRACK_LOADED: { target: "ready", actions: "clearError" },
+        // A new track arriving means the room moved on, whether or not the
+        // advance acknowledgement made it back. Going to `ready` left the host
+        // paused at the new song until someone pressed play again.
+        TRACK_LOADED: { target: "playing", actions: "clearError" },
         TRACK_ENDED: "transitioning",
         NEXT_REQUESTED: "transitioning",
         PREVIOUS_REQUESTED: "previousLoading",

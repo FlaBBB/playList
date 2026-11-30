@@ -2,14 +2,20 @@ import { Server, Socket } from "socket.io";
 import { sql } from "../db/client";
 import { roomManager } from "../state/roomManager";
 import { redisCache } from "../lib/redis";
-import { addApprovedSong, approveSong, clearQueue, deleteSong, updateSongTitle } from "../services/liveQueue/index";
+import {
+  addApprovedSong,
+  approveSong,
+  clearQueue,
+  deleteSong,
+  reorderQueue,
+  updateSongTitle,
+} from "../services/liveQueue/index";
 import { broadcastQueue } from "./queueBroadcast";
 import { isAdminForRoom } from "./adminSession";
 import { generateUniquePasskey } from "../lib/passkey";
 import { normalizeRoomMode } from "../services/rooms";
 
 export function handleAdminEvents(io: Server, socket: Socket) {
-  
   // Approve song request
   socket.on("approve_song", async (data: { roomId: string; songId: string }, callback) => {
     const { roomId, songId } = data;
@@ -45,6 +51,34 @@ export function handleAdminEvents(io: Server, socket: Socket) {
       if (callback) callback({ success: false, error: "Database error" });
     }
   });
+
+  socket.on(
+    "reorder_queue",
+    async (data: { roomId: string; songId: string; toIndex: number }, callback) => {
+      const { roomId, songId, toIndex } = data;
+      if (!roomId || !songId || typeof toIndex !== "number") {
+        if (callback) callback({ success: false, error: "Missing fields" });
+        return;
+      }
+      if (!isAdminForRoom(socket, roomId)) {
+        if (callback) callback({ success: false, error: "Unauthorized" });
+        return;
+      }
+
+      try {
+        const result = await reorderQueue(roomId, songId, toIndex);
+        if (!result.ok) {
+          if (callback) callback({ success: false, error: result.error });
+          return;
+        }
+        await broadcastQueue(io, roomId);
+        if (callback) callback({ success: true });
+      } catch (err) {
+        console.error(err);
+        if (callback) callback({ success: false, error: "Database error" });
+      }
+    },
+  );
 
   // Delete/Reject song request (Silently rejected from user's perspective, deleted entirely)
   socket.on("delete_song", async (data: { roomId: string; songId: string }, callback) => {
@@ -83,34 +117,37 @@ export function handleAdminEvents(io: Server, socket: Socket) {
   });
 
   // Edit song title
-  socket.on("edit_song", async (data: { roomId: string; songId: string; newTitle: string }, callback) => {
-    const { roomId, songId, newTitle } = data;
+  socket.on(
+    "edit_song",
+    async (data: { roomId: string; songId: string; newTitle: string }, callback) => {
+      const { roomId, songId, newTitle } = data;
 
-    if (!roomId || !songId || !newTitle) {
-      if (callback) callback({ success: false, error: "Missing fields" });
-      return;
-    }
-
-    if (!isAdminForRoom(socket, roomId)) {
-      if (callback) callback({ success: false, error: "Unauthorized" });
-      return;
-    }
-
-    try {
-      const result = await updateSongTitle(roomId, songId, newTitle);
-      if (!result.ok) {
-        if (callback) callback({ success: false, error: "Song not found" });
+      if (!roomId || !songId || !newTitle) {
+        if (callback) callback({ success: false, error: "Missing fields" });
         return;
       }
 
-      io.to(roomId).emit("song_updated", result.song);
+      if (!isAdminForRoom(socket, roomId)) {
+        if (callback) callback({ success: false, error: "Unauthorized" });
+        return;
+      }
 
-      if (callback) callback({ success: true, song: result.song });
-    } catch (err) {
-      console.error(err);
-      if (callback) callback({ success: false, error: "Database error" });
-    }
-  });
+      try {
+        const result = await updateSongTitle(roomId, songId, newTitle);
+        if (!result.ok) {
+          if (callback) callback({ success: false, error: "Song not found" });
+          return;
+        }
+
+        io.to(roomId).emit("song_updated", result.song);
+
+        if (callback) callback({ success: true, song: result.song });
+      } catch (err) {
+        console.error(err);
+        if (callback) callback({ success: false, error: "Database error" });
+      }
+    },
+  );
 
   // Clear all pending and approved songs from the queue
   socket.on("clear_queue", async (data: { roomId: string; adminToken: string }, callback) => {
@@ -141,79 +178,94 @@ export function handleAdminEvents(io: Server, socket: Socket) {
     }
   });
 
-
   // Admin adds song directly to queue (no approval needed)
-  socket.on("admin_add_song", async (data: { roomId: string; youtubeId: string; title: string; author: string; adminToken: string }, callback) => {
-    const { roomId, youtubeId, title, author, adminToken } = data;
+  socket.on(
+    "admin_add_song",
+    async (
+      data: {
+        roomId: string;
+        youtubeId: string;
+        title: string;
+        author: string;
+        adminToken: string;
+      },
+      callback,
+    ) => {
+      const { roomId, youtubeId, title, author, adminToken } = data;
 
-    if (!roomId || !youtubeId || !title || !adminToken) {
-      if (callback) callback({ success: false, error: "Missing fields" });
-      return;
-    }
-
-    try {
-      // Verify admin authorization
-      const adminId = await redisCache.client.get(`admin_session:${adminToken}`);
-      if (!adminId) {
-        if (callback) callback({ success: false, error: "Unauthorized" });
+      if (!roomId || !youtubeId || !title || !adminToken) {
+        if (callback) callback({ success: false, error: "Missing fields" });
         return;
       }
 
-      const newSong = await addApprovedSong(roomId, {
-        id: crypto.randomUUID(),
-        youtubeId,
-        title,
-        author: author || "",
-        submittedBy: adminId,
-        createdAt: new Date().toISOString(),
-      });
+      try {
+        // Verify admin authorization
+        const adminId = await redisCache.client.get(`admin_session:${adminToken}`);
+        if (!adminId) {
+          if (callback) callback({ success: false, error: "Unauthorized" });
+          return;
+        }
 
-      console.log(`[ADMIN] Song directly added to queue for room ${roomId}: ${newSong.title}`);
+        const newSong = await addApprovedSong(roomId, {
+          id: crypto.randomUUID(),
+          youtubeId,
+          title,
+          author: author || "",
+          submittedBy: adminId,
+          createdAt: new Date().toISOString(),
+        });
 
-      io.to(`${roomId}:admin`).emit("song_approved", newSong);
-      io.to(`${roomId}:participant`).emit("song_approved", newSong);
-      io.to(`${roomId}:eo`).emit("song_approved", newSong);
+        console.log(`[ADMIN] Song directly added to queue for room ${roomId}: ${newSong.title}`);
 
-      // Send authoritative queue snapshot
-      await broadcastQueue(io, roomId);
+        io.to(`${roomId}:admin`).emit("song_approved", newSong);
+        io.to(`${roomId}:participant`).emit("song_approved", newSong);
+        io.to(`${roomId}:eo`).emit("song_approved", newSong);
 
-      if (callback) callback({ success: true, song: newSong });
-    } catch (err) {
-      console.error(err);
-      if (callback) callback({ success: false, error: "Database error" });
-    }
-  });
+        // Send authoritative queue snapshot
+        await broadcastQueue(io, roomId);
+
+        if (callback) callback({ success: true, song: newSong });
+      } catch (err) {
+        console.error(err);
+        if (callback) callback({ success: false, error: "Database error" });
+      }
+    },
+  );
 
   // Create a new station (room)
-  socket.on("create_station", async (data: { roomId: string; adminToken: string; mode?: string }, callback) => {
-    const { roomId, adminToken } = data;
-    if (!roomId || !adminToken) return callback?.({ success: false, error: "Missing fields" });
-    const mode = normalizeRoomMode(data.mode);
+  socket.on(
+    "create_station",
+    async (data: { roomId: string; adminToken: string; mode?: string }, callback) => {
+      const { roomId, adminToken } = data;
+      if (!roomId || !adminToken) return callback?.({ success: false, error: "Missing fields" });
+      const mode = normalizeRoomMode(data.mode);
 
-    try {
-      const adminId = await redisCache.client.get(`admin_session:${adminToken}`);
-      if (!adminId) return callback?.({ success: false, error: "Unauthorized" });
+      try {
+        const adminId = await redisCache.client.get(`admin_session:${adminToken}`);
+        if (!adminId) return callback?.({ success: false, error: "Unauthorized" });
 
-      // Check if room exists
-      const existing = await sql`SELECT id FROM rooms WHERE id = ${roomId}`;
-      if (existing.length > 0) return callback?.({ success: false, error: "Station ID already in use" });
+        // Check if room exists
+        const existing = await sql`SELECT id FROM rooms WHERE id = ${roomId}`;
+        if (existing.length > 0)
+          return callback?.({ success: false, error: "Station ID already in use" });
 
-      const generatedKey = await generateUniquePasskey();
-      
-      await sql`
+        const generatedKey = await generateUniquePasskey();
+
+        await sql`
         INSERT INTO rooms (id, passkey, owner_id, mode) 
         VALUES (${roomId}, ${generatedKey}, ${adminId}, ${mode})
       `;
 
-      await redisCache.setRoomKey(roomId, generatedKey);
-      roomManager.setPasskey(roomId, generatedKey);
+        await redisCache.setRoomKey(roomId, generatedKey);
+        roomManager.setPasskey(roomId, generatedKey);
 
-      if (callback) callback({ success: true, roomId, passkey: generatedKey, mode });
-    } catch (err) {
-      console.error(err);
-      if (callback) callback({ success: false, error: "Internal server error" });
-    }
-  });
+        if (callback) callback({ success: true, roomId, passkey: generatedKey, mode });
+      } catch (err) {
+        console.error(err);
+        if (callback) callback({ success: false, error: "Internal server error" });
+      }
+    },
+  );
 
   // Get my stations
   // Delete a station and everything it owns. The songs table cascades on the
@@ -268,5 +320,4 @@ export function handleAdminEvents(io: Server, socket: Socket) {
       if (callback) callback({ success: false, error: "Internal server error" });
     }
   });
-
 }

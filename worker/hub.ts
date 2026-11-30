@@ -657,6 +657,33 @@ export class RoomHub {
         return { success: true, message: "Song approved", song: approved };
       }
 
+      case "reorder_queue": {
+        if (!this.isAdminOf(session, roomId)) return { success: false, error: "Unauthorized" };
+        const songId = str("songId");
+        const to = data.toIndex;
+        if (typeof to !== "number" || !Number.isInteger(to) || to < 0) {
+          return { success: false, error: "Invalid position" };
+        }
+
+        const rows = this.ctx.storage.sql
+          .exec(
+            `${SONG_COLUMNS} WHERE room_id = ? AND status = 'approved' ORDER BY position`,
+            roomId,
+          )
+          .toArray() as Song[];
+        const from = rows.findIndex((song) => song.id === songId);
+        if (from < 0) return { success: false, error: "Song not in the queue" };
+
+        const [moved] = rows.splice(from, 1);
+        rows.splice(Math.min(to, rows.length), 0, moved);
+        for (let index = 0; index < rows.length; index++) {
+          this.sql("UPDATE songs SET position = ? WHERE id = ?", index + 1, rows[index].id);
+        }
+
+        this.broadcastQueue(roomId);
+        return { success: true };
+      }
+
       case "delete_song": {
         if (!this.isAdminOf(session, roomId)) return { success: false, error: "Unauthorized" };
         const songId = str("songId");

@@ -13,6 +13,7 @@ type AdminQueueState = {
   applyNewPendingSong: (song: PendingSong) => void;
   applySongApproved: (song: Track) => void;
   applySongDeleted: (songId: string) => void;
+  applyReorder: (songId: string, toIndex: number) => void;
   applySongUpdated: (payload: SongUpdatedPayload) => void;
   clearEntireQueue: () => void;
   setProcessingId: (id: string | null) => void;
@@ -51,6 +52,15 @@ export const useAdminQueueStore = create<AdminQueueState>((set) => ({
       pendingQueue: state.pendingQueue.filter((song) => song.id !== songId),
       fullQueue: state.fullQueue.filter((song) => song.id !== songId),
     })),
+  applyReorder: (songId, toIndex) =>
+    set((state) => {
+      const from = state.fullQueue.findIndex((song) => song.id === songId);
+      if (from < 0) return state;
+      const queue = [...state.fullQueue];
+      const [moved] = queue.splice(from, 1);
+      queue.splice(Math.max(0, Math.min(toIndex, queue.length)), 0, moved);
+      return { fullQueue: queue };
+    }),
   applySongUpdated: ({ id, title }) =>
     set((state) => ({
       pendingQueue: state.pendingQueue.map((song) => (song.id === id ? { ...song, title } : song)),

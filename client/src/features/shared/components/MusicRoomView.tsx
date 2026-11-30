@@ -27,6 +27,8 @@ interface MusicRoomViewProps {
   onGoToSearch?: () => void;
   /** Admin only: remove a queued track. */
   onRemoveTrack?: (trackId: string) => void;
+  /** Admin only: move a queued track to another index. */
+  onReorderTrack?: (trackId: string, toIndex: number) => void;
   removingTrackId?: string | null;
 }
 
@@ -92,6 +94,7 @@ export function MusicRoomView({
   onTogglePlay,
   onGoToSearch,
   onRemoveTrack,
+  onReorderTrack,
   removingTrackId = null,
 }: MusicRoomViewProps) {
   const isAdmin = role === "admin";
@@ -143,6 +146,7 @@ export function MusicRoomView({
             roomId={roomId}
             onAddToQueue={onGoToSearch}
             onRemove={isAdmin ? onRemoveTrack : undefined}
+            onReorder={isAdmin ? onReorderTrack : undefined}
             removingId={removingTrackId}
           />
         </div>

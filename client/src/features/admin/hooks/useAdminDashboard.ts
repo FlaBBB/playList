@@ -60,6 +60,7 @@ export function useAdminDashboard(roomId: string) {
   const applyNewPendingSong = useAdminQueueStore((state) => state.applyNewPendingSong);
   const applySongApproved = useAdminQueueStore((state) => state.applySongApproved);
   const applySongDeleted = useAdminQueueStore((state) => state.applySongDeleted);
+  const applyReorder = useAdminQueueStore((state) => state.applyReorder);
   const applySongUpdated = useAdminQueueStore((state) => state.applySongUpdated);
   const clearEntireQueue = useAdminQueueStore((state) => state.clearEntireQueue);
   const setProcessingId = useAdminQueueStore((state) => state.setProcessingId);
@@ -174,8 +175,11 @@ export function useAdminDashboard(roomId: string) {
             }
             let advanced = false;
             if (res.stale) {
+              // The room already moved on. Treat it as an advance so the player
+              // machine returns to `playing`; reporting failure here dropped it
+              // into `error` and the room stopped with no way back.
               guardRef.current = settle(guardRef.current, "next");
-              resolve(false);
+              resolve(true);
               return;
             }
             if (res.success) {
@@ -440,6 +444,15 @@ export function useAdminDashboard(roomId: string) {
     });
   };
 
+  const handleReorderTrack = (songId: string, toIndex: number) => {
+    const originalPending = [...pendingQueue];
+    const originalFull = [...fullQueue];
+    applyReorder(songId, toIndex);
+    socket.emit("reorder_queue", { roomId, songId, toIndex }, (res: BasicResponse) => {
+      if (!res.success) applyInitialQueues(originalPending, originalFull);
+    });
+  };
+
   const startEditing = (song: PendingSong) => {
     startAdminEditing(song);
   };
@@ -572,6 +585,7 @@ export function useAdminDashboard(roomId: string) {
     togglePlayback,
     handleApprove,
     handleDelete,
+    handleReorderTrack,
     startEditing,
     handleSaveEdit,
     handleAddSong,

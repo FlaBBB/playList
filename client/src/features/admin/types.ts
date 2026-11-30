@@ -58,6 +58,7 @@ export interface PlaybackControllerProps {
   togglePlayback: (isPlaying: boolean) => void;
   /** Remove a queued track. The server event is admin-gated. */
   onRemoveTrack: (trackId: string) => void;
+  onReorderTrack: (trackId: string, toIndex: number) => void;
   removingTrackId: string | null;
 }
 
