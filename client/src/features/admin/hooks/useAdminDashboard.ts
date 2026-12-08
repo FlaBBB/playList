@@ -330,6 +330,9 @@ export function useAdminDashboard(roomId: string) {
       const approved = queue.filter((q) => q.status === "approved") as Track[];
 
       applyInitialQueues(pending, approved);
+      // A new request outranks the radio peek, so the host's prewarm and label
+      // follow the queue as soon as something is approved.
+      if (approved.length > 0) setUpNext(approved[0] ?? null);
 
       // Only request next track if there is at least one approved song.
       if (

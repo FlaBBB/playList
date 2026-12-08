@@ -78,6 +78,11 @@ export const TrackMetadata = ({ track, isPlaying = false }: TrackMetadataProps) 
           className={cn("shrink-0", !isPlaying && "text-on-surface-variant")}
         />
         {isPlaying ? "Playing now" : "Paused"}
+        {track.autoplay ? (
+          <span className="rounded-m3-full bg-secondary-container px-2 py-0.5 text-label-small normal-case tracking-normal text-on-secondary-container">
+            Auto-play
+          </span>
+        ) : null}
       </p>
       <h1 className="line-clamp-3 text-headline-medium-emphasized text-on-surface">
         {track.title}

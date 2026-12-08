@@ -5,6 +5,8 @@ export interface Track {
   author: string;
   artist?: string;
   thumbnail?: string;
+  /** True when the room picked this from its radio pool, not from a request. */
+  autoplay?: boolean;
 }
 
 export interface PendingSong {

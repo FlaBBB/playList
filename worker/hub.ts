@@ -1,5 +1,6 @@
 import { hashPassword, verifyPassword } from "./lib/password";
 import { searchSuggestions, searchYouTube } from "./lib/youtube";
+import { fetchRadioTracks, type RadioTrack } from "../shared/radio";
 
 export interface Env {
   ROOM: DurableObjectNamespace;
@@ -24,6 +25,9 @@ type Song = {
   approvedAt: number | null;
   doneAt: number | null;
   position: number;
+  thumbnail?: string;
+  duration?: string;
+  autoplay?: boolean;
 };
 
 type Session = { sid: string; room: string | null; role: Role | null };
@@ -670,7 +674,7 @@ export class RoomHub {
             `${SONG_COLUMNS} WHERE room_id = ? AND status = 'approved' ORDER BY position`,
             roomId,
           )
-          .toArray() as Song[];
+          .toArray() as unknown as Song[];
         const from = rows.findIndex((song) => song.id === songId);
         if (from < 0) return { success: false, error: "Song not in the queue" };
 
@@ -719,6 +723,7 @@ export class RoomHub {
           roomId,
         ).rowsWritten;
         this.setMeta(roomId, "nowPlaying", "");
+        this.setMeta(roomId, "autoplayCurrent", "");
         this.broadcast(roomId, "queue_cleared", { roomId });
         this.broadcast(roomId, "now_playing_updated", null);
         this.broadcastQueue(roomId);
@@ -783,15 +788,29 @@ export class RoomHub {
           return { success: true, stale: true };
         }
 
-        const transition = this.transition(roomId);
+        let transition: {
+          oldTrackId: string | null;
+          oldTrack: Song | null;
+          nextTrack: Song | null;
+          upNext: Song | null;
+        } = this.transition(roomId);
+        if (!transition.nextTrack) {
+          const autoplay = await this.nextAutoplay(roomId, transition.oldTrack);
+          if (autoplay) {
+            transition = { ...transition, nextTrack: autoplay.song, upNext: autoplay.upNext };
+          }
+        }
         this.setMeta(roomId, "lastTransition", key);
-        this.broadcast(roomId, "track_transitioned", transition);
-        this.broadcast(roomId, "now_playing_updated", transition.nextTrack);
-        if (transition.nextTrack) {
-          this.broadcast(roomId, "song_removed_from_queue", { songId: transition.nextTrack.id });
+
+        const { oldTrackId, nextTrack, upNext } = transition;
+        this.broadcast(roomId, "track_transitioned", { oldTrackId, nextTrack, upNext });
+        this.broadcast(roomId, "now_playing_updated", nextTrack);
+        // Autoplay is not in the queue, so there is nothing to remove there.
+        if (nextTrack && !nextTrack.autoplay) {
+          this.broadcast(roomId, "song_removed_from_queue", { songId: nextTrack.id });
         }
         this.broadcastQueue(roomId);
-        return { success: true, ...transition };
+        return { success: true, oldTrackId, nextTrack, upNext };
       }
 
       case "previous_track": {
@@ -923,7 +942,7 @@ export class RoomHub {
 
   private songById(songId: string): Song | null {
     return (
-      (this.ctx.storage.sql.exec(SONG_COLUMNS + " WHERE id = ?", songId).toArray()[0] as Song) ??
+      (this.ctx.storage.sql.exec(SONG_COLUMNS + " WHERE id = ?", songId).toArray()[0] as unknown as Song) ??
       null
     );
   }
@@ -984,7 +1003,152 @@ export class RoomHub {
   private nowPlaying(roomId: string): Song | null {
     const id = this.getMeta(roomId, "nowPlaying");
     if (!id) return null;
-    return this.songById(id);
+    const song = this.songById(id);
+    if (song) return song;
+
+    // Autoplay tracks are not rows in `songs`; they live in meta so they never
+    // reach the queue, the moderation list or the most-played chart.
+    const raw = this.getMeta(roomId, "autoplayCurrent");
+    if (!raw) return null;
+    try {
+      const autoplay = JSON.parse(raw) as Song;
+      return autoplay.id === id ? autoplay : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private autoplayPool(roomId: string): RadioTrack[] {
+    const raw = this.getMeta(roomId, "autoplayPool");
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as RadioTrack[];
+      return Array.isArray(parsed)
+        ? parsed.filter((track) => Boolean(track?.youtubeId && track.title))
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private autoplayHistory(roomId: string): string[] {
+    const raw = this.getMeta(roomId, "autoplayHistory");
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private queuedVideoIds(roomId: string): Set<string> {
+    const rows = this.ctx.storage.sql
+      .exec(
+        "SELECT youtube_id AS youtubeId FROM songs WHERE room_id = ? AND status IN ('pending','approved')",
+        roomId,
+      )
+      .toArray() as { youtubeId: string }[];
+    return new Set(rows.map((row) => row.youtubeId));
+  }
+
+  private autoplaySong(track: RadioTrack, status: "playing" | "approved"): Song {
+    return {
+      id: status === "playing" ? crypto.randomUUID() : `auto:${track.youtubeId}`,
+      youtubeId: track.youtubeId,
+      title: track.title,
+      author: track.author,
+      status,
+      submittedBy: "auto-play",
+      createdAt: Date.now(),
+      approvedAt: null,
+      doneAt: null,
+      position: 0,
+      thumbnail: track.thumbnail,
+      duration: track.duration,
+      autoplay: true,
+    };
+  }
+
+  /** The next pool entry, for upNext and for warming its stream. */
+  private peekAutoplay(roomId: string): Song | null {
+    const pool = this.autoplayPool(roomId);
+    const history = new Set(this.autoplayHistory(roomId));
+    const queued = this.queuedVideoIds(roomId);
+    const next = pool.find(
+      (track) => !history.has(track.youtubeId) && !queued.has(track.youtubeId),
+    );
+    return next ? this.autoplaySong(next, "approved") : null;
+  }
+
+  private async fillAutoplayPool(
+    roomId: string,
+    seed: { youtubeId: string; title?: string; author?: string },
+    existing: RadioTrack[],
+  ): Promise<RadioTrack[]> {
+    const fetched = await fetchRadioTracks({
+      videoId: seed.youtubeId,
+      title: seed.title,
+      author: seed.author,
+    });
+    if (fetched.length === 0) return existing;
+
+    const history = new Set(this.autoplayHistory(roomId));
+    const queued = this.queuedVideoIds(roomId);
+    const seen = new Set(existing.map((track) => track.youtubeId));
+    const fresh = fetched.filter(
+      (track) =>
+        !history.has(track.youtubeId) &&
+        !queued.has(track.youtubeId) &&
+        !seen.has(track.youtubeId) &&
+        track.youtubeId !== seed.youtubeId,
+    );
+    const pool = [...existing, ...fresh].slice(0, 60);
+    this.setMeta(roomId, "autoplayPool", JSON.stringify(pool));
+    return pool;
+  }
+
+  /**
+   * The track to play when nothing is queued. A request resets the pool so the
+   * room follows what its people chose; an autoplay track keeps the pool.
+   */
+  private async nextAutoplay(
+    roomId: string,
+    last: Song | null,
+  ): Promise<{ song: Song; upNext: Song | null } | null> {
+    if (!last?.youtubeId) return null;
+
+    let pool = this.autoplayPool(roomId);
+    if (!last.autoplay) {
+      pool = await this.fillAutoplayPool(roomId, last, []);
+    } else if (pool.length < 3) {
+      pool = await this.fillAutoplayPool(roomId, last, pool);
+    }
+
+    const history = new Set(this.autoplayHistory(roomId));
+    const queued = this.queuedVideoIds(roomId);
+
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const track = pool.shift();
+      if (!track) break;
+      if (track.youtubeId === last.youtubeId) continue;
+      if (history.has(track.youtubeId) || queued.has(track.youtubeId)) continue;
+
+      const song = this.autoplaySong(track, "playing");
+      this.setMeta(roomId, "autoplayPool", JSON.stringify(pool));
+      this.setMeta(roomId, "nowPlaying", song.id);
+      this.setMeta(roomId, "autoplayCurrent", JSON.stringify(song));
+      this.setMeta(roomId, "isPlaying", "true");
+      this.setMeta(
+        roomId,
+        "autoplayHistory",
+        JSON.stringify([track.youtubeId, ...history].slice(0, 50)),
+      );
+      return { song, upNext: this.peekAutoplay(roomId) };
+    }
+
+    this.setMeta(roomId, "autoplayPool", JSON.stringify(pool));
+    return null;
   }
 
   private queueWindow(roomId: string, role: Role) {
@@ -993,7 +1157,7 @@ export class RoomHub {
         `${SONG_COLUMNS} WHERE room_id = ? AND status IN ('pending','approved') ORDER BY status = 'approved', position LIMIT 50`,
         roomId,
       )
-      .toArray() as Song[];
+      .toArray() as unknown as Song[];
     return role === "admin" ? rows : rows.filter((song) => song.status === "approved");
   }
 
@@ -1007,7 +1171,7 @@ export class RoomHub {
         safeLimit + 1,
         Math.max(0, cursor),
       )
-      .toArray() as Song[];
+      .toArray() as unknown as Song[];
     const total = (
       this.ctx.storage.sql
         .exec("SELECT COUNT(*) AS n FROM songs WHERE room_id = ? AND status = ?", roomId, status)
@@ -1020,6 +1184,7 @@ export class RoomHub {
   private transition(roomId: string) {
     const old = this.nowPlaying(roomId);
     const now = Date.now();
+    this.setMeta(roomId, "autoplayCurrent", "");
 
     if (old) {
       this.sql("UPDATE songs SET status = 'done', done_at = ? WHERE id = ?", now, old.id);
@@ -1030,7 +1195,7 @@ export class RoomHub {
         `${SONG_COLUMNS} WHERE room_id = ? AND status = 'approved' ORDER BY position LIMIT 1`,
         roomId,
       )
-      .toArray()[0] as Song | undefined;
+      .toArray()[0] as unknown as Song | undefined;
 
     if (next) {
       this.sql("UPDATE songs SET status = 'playing', approved_at = ? WHERE id = ?", now, next.id);
@@ -1045,10 +1210,11 @@ export class RoomHub {
         `${SONG_COLUMNS} WHERE room_id = ? AND status = 'approved' ORDER BY position LIMIT 1`,
         roomId,
       )
-      .toArray()[0] as Song | undefined;
+      .toArray()[0] as unknown as Song | undefined;
 
     return {
       oldTrackId: old?.id ?? null,
+      oldTrack: old,
       nextTrack: next ? { ...next, status: "playing" as const } : null,
       upNext: upNext ?? null,
     };
@@ -1061,16 +1227,17 @@ export class RoomHub {
         `${SONG_COLUMNS} WHERE room_id = ? AND status = 'done' ORDER BY done_at DESC LIMIT 1`,
         roomId,
       )
-      .toArray()[0] as Song | undefined;
+      .toArray()[0] as unknown as Song | undefined;
     if (!lastDone) return null;
 
-    if (current) {
+    if (current && !current.autoplay) {
       this.sql(
         "UPDATE songs SET status = 'approved', approved_at = ? WHERE id = ?",
         Date.now(),
         current.id,
       );
     }
+    this.setMeta(roomId, "autoplayCurrent", "");
     this.sql("UPDATE songs SET status = 'playing', done_at = NULL WHERE id = ?", lastDone.id);
     this.setMeta(roomId, "nowPlaying", lastDone.id);
 
@@ -1081,7 +1248,8 @@ export class RoomHub {
 
     return {
       previousTrack: { ...lastDone, status: "playing" as const },
-      returnedTrack: current ? { ...current, status: "approved" as const } : null,
+      returnedTrack:
+        current && !current.autoplay ? { ...current, status: "approved" as const } : null,
       hasPrevious,
     };
   }
