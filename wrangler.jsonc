@@ -1,6 +1,10 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "playlist",
+  // The residential resolver. YouTube bot-checks this Worker's datacenter
+  // address for most tracks, so previews are forwarded to the Bun server behind
+  // this hostname instead. Point it at your own resolver before deploying.
+  "vars": { "PREVIEW_ORIGIN": "https://preview.flab.my.id" },
   "main": "worker/index.ts",
   "compatibility_date": "2026-09-24",
   "compatibility_flags": ["nodejs_compat"],
