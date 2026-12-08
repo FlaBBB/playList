@@ -7,6 +7,16 @@ export interface Env {
   ROOM: DurableObjectNamespace;
   ASSETS: Fetcher;
   ADMIN_INVITE_CODE?: string;
+  /**
+   * A self-hosted resolver to use instead of this Worker's own address.
+   *
+   * YouTube answers the player with "Sign in to confirm you're not a bot" for a
+   * large share of tracks when the request comes from a datacenter address. A
+   * residential Bun server (`server/`) resolves them normally, so when this is
+   * set the preview routes are forwarded there and the Worker never calls
+   * YouTube itself. It must be an https origin; unset keeps today's behaviour.
+   */
+  PREVIEW_ORIGIN?: string;
 }
 
 const json = (body: unknown, status = 200) =>
@@ -60,6 +70,14 @@ export default {
 
     // 11-character ids only, so this never becomes an open proxy.
     const stream = /^\/api\/preview\/([A-Za-z0-9_-]{11})\/stream$/.exec(url.pathname);
+
+    // A residential resolver beats this Worker's datacenter address for the
+    // tracks YouTube bot-checks. Forward the whole preview surface, stream
+    // included, so the resolver's IP is the one the signed URL is bound to.
+    if (env.PREVIEW_ORIGIN && url.pathname.startsWith("/api/preview/")) {
+      return harden(await forwardPreview(env.PREVIEW_ORIGIN, req));
+    }
+
     if (stream) return harden(await proxyStream(stream[1], req, ctx));
 
     // Preview resolution is stateless: it needs no room, so it is answered here
@@ -87,12 +105,54 @@ async function resolvePreview(
   fresh = false,
 ): Promise<Response> {
   try {
-    const { mimeType, loudnessLufs } = await getAudioStream(videoId, ctx, fresh);
-    return json({ url: `/api/preview/${videoId}/stream`, mimeType, loudnessLufs });
+    const audio = await getAudioStream(videoId, ctx, fresh);
+    return json({
+      // Always the stable stream URL. `fresh` re-resolves the cache behind it;
+      // carrying it into the media URL would make every range request fresh.
+      url: `/api/preview/${videoId}/stream`,
+      mimeType: audio.mimeType,
+      loudnessLufs: audio.loudnessLufs,
+      contentLength: audio.contentLength,
+    });
   } catch (err) {
     console.error(`[preview] ${videoId}:`, err);
     return json({ error: "Failed to get audio stream" }, 502);
   }
+}
+
+/**
+ * Forwards a preview request to the self-hosted resolver.
+ *
+ * Only an origin from the deployment configuration is accepted, never a value
+ * from the request, and the path is rebuilt from the request so `PREVIEW_ORIGIN`
+ * cannot be turned into an open proxy.
+ */
+async function forwardPreview(origin: string, req: Request): Promise<Response> {
+  const base = new URL(origin);
+  if (base.protocol !== "https:") {
+    return json({ error: "Preview resolver must be https" }, 500);
+  }
+  const incoming = new URL(req.url);
+  const target = new URL(incoming.pathname + incoming.search, base);
+  const headers = new Headers(req.headers);
+  for (const name of [
+    "host",
+    "cf-connecting-ip",
+    "cf-ray",
+    "cf-visitor",
+    "x-forwarded-for",
+    "cookie",
+    "authorization",
+  ]) {
+    headers.delete(name);
+  }
+  const response = await fetch(target, {
+    method: req.method,
+    headers,
+    body: req.method === "GET" || req.method === "HEAD" ? null : req.body,
+    redirect: "follow",
+  });
+  return response;
 }
 
 /**
@@ -114,16 +174,27 @@ async function proxyStream(
   }
 
   const range = req.headers.get("Range");
-  let response = await fetch(upstream.url, { headers: range ? { Range: range } : {} });
+  const streamHeaders = (stream: Awaited<ReturnType<typeof getAudioStream>>) => {
+    const headers: Record<string, string> = {
+      "User-Agent": stream.userAgent,
+      "Accept-Encoding": "identity",
+      Origin: "https://www.youtube.com",
+      Referer: "https://www.youtube.com/",
+    };
+    if (range) headers.Range = range;
+    return headers;
+  };
+  let response = await fetch(upstream.url, { headers: streamHeaders(upstream) });
 
   // A signed URL that the media server has started refusing is still valid for
   // up to the resolve cache's five minutes, so a track could fail for all of it.
   // One fresh resolve is enough to get past it, and it is the same recovery the
   // resolve endpoint already offers — this path just had no way to ask for it.
-  if (response.status === 401 || response.status === 403) {
+  if (response.status === 401 || response.status === 403 || response.status === 410) {
     try {
+      await response.body?.cancel();
       upstream = await getAudioStream(videoId, ctx, true);
-      response = await fetch(upstream.url, { headers: range ? { Range: range } : {} });
+      response = await fetch(upstream.url, { headers: streamHeaders(upstream) });
     } catch (err) {
       console.error(`[stream] ${videoId} fresh retry:`, err);
     }
@@ -134,7 +205,7 @@ async function proxyStream(
   }
 
   const headers = new Headers({
-    "Content-Type": upstream.mimeType,
+    "Content-Type": upstream.mimeType.split(";")[0] ?? "audio/webm",
     "Accept-Ranges": "bytes",
     "Cache-Control": "no-store",
     "Access-Control-Allow-Origin": "*",

@@ -38,11 +38,13 @@ real audio URL. Two things make the naive version fail, so the server proxies:
 origin with `Range` support. Same-origin means no CORS at all, and the fetch
 happens from this server's IP, which satisfies the IP lock.
 
-Resolution uses a single HTTP POST to YouTube's innertube player endpoint with the
-`ANDROID_VR` client (`server/src/services/preview/innertube.ts`). That client is
-served plain signed URLs with no `signatureCipher` to decode, so there is **no
-yt-dlp binary and no subprocess** — just `fetch`. Resolved URLs are cached until
-just before expiry.
+Resolution uses the tokenless innertube clients in `shared/innertube.ts`
+(`VISIONOS`, then `IOS_PRODUCER`, then `ANDROID_VR`), each with the full client
+context and a fresh visitor on refusal. They are served plain signed URLs with
+no `signatureCipher` to decode, so there is **no yt-dlp binary and no
+subprocess** — just `fetch`. A resolved URL is checked with a bounded range
+before it is returned, and the proxy streams the body one mebibyte at a time
+with stall retries and a fresh resolve when the host refuses a URL.
 
 The client is unchanged: it still calls `/api/preview/:id` and reads `{ url }`.
 

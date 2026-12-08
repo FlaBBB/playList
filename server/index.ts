@@ -129,20 +129,25 @@ httpServer.on("request", async (req: IncomingMessage, res: ServerResponse) => {
       return;
     }
 
+    const fresh = url.searchParams.get("fresh") === "1";
+
     try {
       if (action === "stream") {
-        await proxyAudioStream(videoId, req, res);
+        await proxyAudioStream(videoId, req, res, { fresh });
         return;
       }
 
-      const stream = await getAudioStream(videoId);
+      const stream = await getAudioStream(videoId, fresh);
       setCORS();
-      res.writeHead(200, { "Content-Type": "application/json" });
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(
         JSON.stringify({
+          // Always the stable stream URL. `fresh` re-resolves the cache behind it;
+          // carrying it into the media URL would make every range request fresh.
           url: `/api/preview/${videoId}/stream`,
           mimeType: stream.mimeType,
           loudnessLufs: stream.loudnessLufs,
+          contentLength: stream.contentLength,
         }),
       );
     } catch (err) {

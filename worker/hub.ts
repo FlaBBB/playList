@@ -1,5 +1,5 @@
 import { hashPassword, verifyPassword } from "./lib/password";
-import { resolveAudio, searchSuggestions, searchYouTube } from "./lib/youtube";
+import { searchSuggestions, searchYouTube } from "./lib/youtube";
 
 export interface Env {
   ROOM: DurableObjectNamespace;
