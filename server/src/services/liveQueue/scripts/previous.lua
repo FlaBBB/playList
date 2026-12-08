@@ -17,10 +17,21 @@ end
 local currentTrackId = redis.call('GET', nowPlayingKey)
 local currentTrack = nil
 if currentTrackId then
-  currentTrack = cjson.decode(redis.call('GET', songPrefix .. currentTrackId) or '{}')
-  currentTrack.status = 'approved'
-  redis.call('SET', songPrefix .. currentTrackId, cjson.encode(currentTrack))
-  redis.call('LPUSH', approvedKey, currentTrackId)
+  local rawCurrent = redis.call('GET', songPrefix .. currentTrackId)
+  if rawCurrent then
+    currentTrack = cjson.decode(rawCurrent)
+    -- Autoplay is not a request. Going back past it must not add it to the
+    -- approved queue, or the room would keep replaying radio tracks as if
+    -- someone had asked for them.
+    if currentTrack.autoplay then
+      currentTrack = nil
+      redis.call('DEL', songPrefix .. currentTrackId)
+    else
+      currentTrack.status = 'approved'
+      redis.call('SET', songPrefix .. currentTrackId, cjson.encode(currentTrack))
+      redis.call('LPUSH', approvedKey, currentTrackId)
+    end
+  end
 end
 
 local previousTrack = cjson.decode(redis.call('GET', songPrefix .. previousTrackId) or '{}')

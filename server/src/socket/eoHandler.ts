@@ -1,7 +1,8 @@
 import { Server, Socket } from "socket.io";
 import { roomManager } from "../state/roomManager";
 import { isAdminForRoom } from "./adminSession";
-import { previousTrack, transitionToNextTrack } from "../services/liveQueue/index";
+import { getSong, previousTrack, transitionToNextTrack } from "../services/liveQueue/index";
+import { nextAutoplay } from "../services/autoplay";
 import { broadcastQueue } from "./queueBroadcast";
 import { redis } from "../lib/redis";
 
@@ -55,13 +56,28 @@ export function handleEOEvents(io: Server, socket: Socket) {
           return;
         }
 
-        const { oldTrackId, nextTrack, upNext, queueVersion } = transition;
+        let { oldTrackId, nextTrack, upNext, queueVersion } = transition;
+
+        // Nothing was queued: continue the room from its radio pool instead of
+        // stopping. The autoplay track is never put into the approved queue.
+        if (!nextTrack) {
+          const previous = oldTrackId ? await getSong(oldTrackId) : null;
+          const autoplay = await nextAutoplay(roomId, previous);
+          if (autoplay) {
+            nextTrack = autoplay.song;
+            upNext = autoplay.upNext;
+            queueVersion = autoplay.queueVersion;
+          }
+        }
 
         roomManager.setNowPlaying(roomId, nextTrack);
 
         io.to(roomId).emit("track_transitioned", { oldTrackId, nextTrack, upNext, queueVersion });
         io.to(roomId).emit("now_playing_updated", nextTrack);
-        if (nextTrack) io.to(roomId).emit("song_removed_from_queue", { songId: nextTrack.id });
+        // Autoplay was never in the queue, so there is nothing to remove there.
+        if (nextTrack && !nextTrack.autoplay) {
+          io.to(roomId).emit("song_removed_from_queue", { songId: nextTrack.id });
+        }
 
         // Send authoritative queue snapshot
         await broadcastQueue(io, roomId);

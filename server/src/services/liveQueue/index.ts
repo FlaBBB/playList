@@ -24,6 +24,10 @@ export type QueueSong = {
   youtubeId: string;
   title: string;
   author?: string;
+  thumbnail?: string;
+  duration?: string;
+  /** True for a track the room chose from its radio pool, not a request. */
+  autoplay?: boolean;
   status: "pending" | "approved" | "playing" | "done";
   submittedBy?: string;
   createdAt?: string;
@@ -130,6 +134,16 @@ export async function getQueuePage(
 
   return { items, nextCursor, total };
 }
+
+/** The metadata for one song, request or autoplay. */
+export async function getSong(songId: string): Promise<QueueSong | null> {
+  if (!songId) return null;
+  const raw = await redis.get(key.song(songId));
+  return raw ? (JSON.parse(raw) as QueueSong) : null;
+}
+
+/** Redis keys shared with the autoplay service. */
+export const queueKeys = key;
 
 export async function getNowPlaying(roomId: string) {
   if ((await redis.exists(key.version(roomId))) === 0) await rebuildRoomQueue(roomId);
