@@ -12,6 +12,7 @@
 export type ResolvedStream = {
   url: string;
   loudnessLufs?: number | null;
+  contentLength?: number | null;
 };
 
 const ATTEMPTS = 3;

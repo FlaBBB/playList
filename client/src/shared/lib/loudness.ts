@@ -3,9 +3,9 @@
  *
  * YouTube already measures every track and returns the result with the player
  * response (`trackAbsoluteLoudnessLkfs`), so the resolver in
- * `server/src/services/preview/innertube.ts` forwards it and nothing has to be
- * decoded. That value is per track, which is what makes a loud music video and a
- * quietly mastered art track land at the same level.
+ * `shared/innertube.ts` forwards it and nothing has to be decoded. That value is
+ * per track, which is what makes a loud music video and a quietly mastered art
+ * track land at the same level.
  *
  * The local measurement below is the fallback for the tracks where the field is
  * absent: an EBU R128-ish K-weighting chain over a slice of the stream, then the

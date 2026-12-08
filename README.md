@@ -115,7 +115,28 @@ Inside `server/src`, the code is split into `socket/` (connection, auth, partici
 
 The public hostname is routed to the tunnel and to `http://localhost:3001`. `deploy/README.md` has the full sequence: build the client, create `.env`, create the tunnel token, route DNS, set the ingress rule, install the units, then enable them.
 
-A Cloudflare Workers port exists under `worker/` with `wrangler.jsonc` (one `RoomHub` Durable Object, the preview stream proxy, and static assets from `client/dist`). It is incomplete: the production backend described in `deploy/README.md` runs on a normal host because it needs Socket.IO, Redis, Postgres, and `Bun.password`, none of which exist in the Workers runtime. Treat `worker/` as work in progress.
+A Cloudflare Workers port exists under `worker/` with `wrangler.jsonc` (one `RoomHub` Durable Object, the preview stream proxy, and static assets from `client/dist`). The real-time backend still runs on a normal host: it needs Socket.IO, Redis, Postgres, and `Bun.password`, none of which exist in the Workers runtime.
+
+### Workers and preview audio
+
+YouTube bot-checks a large share of tracks when the player request comes from a
+Cloudflare datacenter address (`LOGIN_REQUIRED: Sign in to confirm you're not a
+bot`), so a Worker cannot resolve every stream by itself. The Worker therefore
+has a `PREVIEW_ORIGIN` setting: when it is an `https://` origin that serves the
+same `/api/preview/*` routes (the Bun server in `server/` does), the Worker
+forwards resolution and streaming there and never calls YouTube itself. That
+keeps the signed URL bound to the residential resolver's IP, which is what makes
+the stream play.
+
+```jsonc
+// wrangler.jsonc
+"vars": { "PREVIEW_ORIGIN": "https://preview.example.com" }
+```
+
+Expose the Bun server on a second hostname (or tunnel) at that origin. Without
+`PREVIEW_ORIGIN`, the Worker falls back to its own resolver and the client falls
+back to the YouTube iframe while the page is visible; the iframe cannot start in
+a hidden tab, so a backgrounded room keeps retrying the direct stream instead.
 
 ## Contributing
 

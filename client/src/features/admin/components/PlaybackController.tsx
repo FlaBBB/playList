@@ -14,6 +14,7 @@ import type { PlaybackControllerProps, PlayerRef } from "../types";
 export function PlaybackController({
   roomId,
   nowPlaying,
+  upNext,
   fullQueue,
   activePlayer,
   hasPreviousTrack,
@@ -34,6 +35,8 @@ export function PlaybackController({
   const playerRefA = useRef<PlayerRef | null>(null);
   const playerRefB = useRef<PlayerRef | null>(null);
   const isPlayingRef = useRef(isPlaying);
+  const streamUrlRef = useRef<string | null>(null);
+  const streamFailedRef = useRef(false);
   const lastPlaybackSyncRef = useRef({ currentTime: 0, duration: 0, isPlaying: false });
   // One advance per track, so the end watchdog and YouTube's own `onEnd` cannot
   // both transition the room.
@@ -46,15 +49,15 @@ export function PlaybackController({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [streamFailed, setStreamFailed] = useState(false);
+  // The iframe cannot be started from a hidden tab without a gesture, so it is
+  // only a fallback while the page is visible. Hidden tabs keep retrying the
+  // direct stream instead of going silent behind an unstartable iframe.
+  const [tabVisible, setTabVisible] = useState(() => document.visibilityState === "visible");
   const [trackLoudness, setTrackLoudness] = useState<number | null>(null);
   // The gain the current track asked for, kept so the normalization toggle can
   // re-apply it without re-measuring.
   const gainRef = useRef(1);
   const normalize = useAudioStore((state) => state.normalize);
-  // True while we replace or tear down the element. Its `pause` event must not
-  // be mistaken for the host pausing the room, or a track change would tell the
-  // server the room stopped.
-  const internalPauseRef = useRef(false);
   const streamIdRef = useRef<string | null>(null);
   // Which track the audio element is actually loaded with. The element keeps the
   // previous track's end state until the next stream URL arrives, so without this
@@ -64,8 +67,6 @@ export function PlaybackController({
   // Consecutive failed resolves for the current track, used to space out retries.
   const resolveFailuresRef = useRef(0);
   const lastResolveAtRef = useRef(0);
-  // Pending "the host paused" report, so a transient pause can be ignored.
-  const pauseReportRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recoveryRef = useRef(false);
   // Last observed playback position, for the stall watchdog.
   const lastProgressRef = useRef({ at: 0, seenAt: Date.now() });
@@ -73,11 +74,13 @@ export function PlaybackController({
   const audioPlayer = useMemo<PlayerRef>(
     () => ({
       playVideo: () => {
-        internalPauseRef.current = false;
-        void audioRef.current?.play().catch(() => {});
+        void audioRef.current?.play().catch((err: unknown) => {
+          // Autoplay can still be refused on a hidden page. The visibility and
+          // gesture listeners retry; announcing it is better than a silent UI.
+          console.warn("[PLAYER] play was refused:", err);
+        });
       },
       pauseVideo: () => {
-        internalPauseRef.current = true;
         audioRef.current?.pause();
       },
       mute: () => {
@@ -100,9 +103,7 @@ export function PlaybackController({
       seekTo: (seconds) => {
         const audio = audioRef.current;
         if (!audio) return;
-        internalPauseRef.current = true;
         audio.currentTime = seconds;
-        internalPauseRef.current = false;
       },
     }),
     [],
@@ -111,6 +112,14 @@ export function PlaybackController({
   useEffect(() => {
     isPlayingRef.current = isPlaying;
   }, [isPlaying]);
+
+  useEffect(() => {
+    streamUrlRef.current = streamUrl;
+  }, [streamUrl]);
+
+  useEffect(() => {
+    streamFailedRef.current = streamFailed;
+  }, [streamFailed]);
 
   useEffect(() => {
     if (nowPlaying) sendPlayback({ type: "TRACK_LOADED" });
@@ -188,10 +197,8 @@ export function PlaybackController({
     const reloading = sameTrack;
     const resumeAt = reloading ? lastProgressRef.current.at : 0;
 
-    internalPauseRef.current = true;
     audio.src = streamUrl;
     audio.load();
-    internalPauseRef.current = false;
     loadedTrackIdRef.current = nowPlaying?.id ?? null;
 
     if (reloading && resumeAt > 1) {
@@ -223,6 +230,14 @@ export function PlaybackController({
       });
     }
   }, [streamUrl, trackLoudness, audioPlayer, onPlayerReady, nowPlaying?.id]);
+
+  // Warm the next track while this one still plays. Resolving costs a player
+  // round trip, and the next transition happens with no one watching; having the
+  // URL already cached is what keeps that gap short on a backgrounded tab.
+  useEffect(() => {
+    if (!streamUrl || !upNext || upNext.id === nowPlaying?.id) return;
+    void fetchStream(upNext.youtubeId).catch(() => {});
+  }, [streamUrl, upNext, nowPlaying?.id]);
 
   /**
    * Re-resolve the current track and resume where it was.
@@ -293,8 +308,6 @@ export function PlaybackController({
         return;
       }
 
-      internalPauseRef.current = true;
-
       // Seek inside the metadata handler, and attach it before loading: a source
       // that comes from the cache can fire `loadedmetadata` during `load()`, and
       // a listener added afterwards never sees it, so the position was lost.
@@ -323,8 +336,6 @@ export function PlaybackController({
       if (audio.readyState >= 1) seekToResume();
 
       await loaded;
-
-      internalPauseRef.current = false;
 
       if (isPlayingRef.current) void audio.play().catch(() => {});
       setStreamUrl(url);
@@ -617,15 +628,51 @@ export function PlaybackController({
   }, [isPlaying]);
 
   // Safari and Chrome can refuse to start the freshly mounted iframe while the
-  // tab is hidden. Resume when the tab is visible again if the room is playing.
+  // tab is hidden, and a hidden page can refuse `audio.play()`. Resume both when
+  // the tab becomes visible, and let the next tap rescue a blocked autoplay.
   useEffect(() => {
     const onVisible = () => {
-      if (document.visibilityState !== "visible" || !isPlayingRef.current) return;
+      const visible = document.visibilityState === "visible";
+      setTabVisible(visible);
+      if (!visible || !isPlayingRef.current) return;
+
       const player = (activePlayer === "A" ? playerRefA : playerRefB).current;
       if (player && player.getPlayerState() !== 1) player.playVideo();
+
+      const audio = audioRef.current;
+      if (
+        audio &&
+        streamUrlRef.current &&
+        !streamFailedRef.current &&
+        audio.paused &&
+        audio.readyState >= 2 &&
+        !audio.ended
+      ) {
+        void audio.play().catch(() => {});
+      }
     };
+
+    const onGesture = () => {
+      if (!isPlayingRef.current) return;
+      const audio = audioRef.current;
+      if (
+        audio &&
+        streamUrlRef.current &&
+        !streamFailedRef.current &&
+        audio.paused &&
+        audio.readyState >= 2 &&
+        !audio.ended
+      ) {
+        void audio.play().catch(() => {});
+      }
+    };
+
     document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
+    window.addEventListener("pointerdown", onGesture);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("pointerdown", onGesture);
+    };
   }, [activePlayer]);
 
   return (
@@ -640,24 +687,13 @@ export function PlaybackController({
         className="hidden"
         onEnded={handleTrackEnd}
         onPlay={() => {
-          internalPauseRef.current = false;
           if (streamIdRef.current) handlePlayerPlay({ current: audioPlayer });
         }}
-        onPause={() => {
-          // Only a real pause is reported. A source swap, a seek, and a buffering
-          // stall all fire this event too, and reporting those told the room it
-          // had been paused — which then paused the element through the state
-          // effect, so the room paused itself.
-          if (internalPauseRef.current) return;
-          if (pauseReportRef.current) clearTimeout(pauseReportRef.current);
-          pauseReportRef.current = setTimeout(() => {
-            const audio = audioRef.current;
-            if (!audio || internalPauseRef.current) return;
-            // Still paused a moment later, with a track loaded and not finished.
-            if (!audio.paused || audio.ended || audio.readyState === 0) return;
-            if (streamIdRef.current) handlePlayerPause({ current: audioPlayer });
-          }, 900);
-        }}
+        // Deliberately no onPause report. A source swap, a seek, a route change
+        // and a buffering stall all fire `pause`; reporting them told the room it
+        // had been paused, which then paused the element itself. The host's own
+        // controls and the lock-screen action are the only pause sources that
+        // should move the room.
         onError={() => {
           // The URL resolved but the media server refused it, which usually means
           // the signature expired. Re-resolve once before giving up on the
@@ -669,7 +705,7 @@ export function PlaybackController({
 
       {/* Fallback for videos whose stream the Worker cannot resolve. It always
           plays, but the browser may suspend it in a hidden tab. */}
-      {streamFailed && nowPlaying ? (
+      {streamFailed && nowPlaying && tabVisible ? (
         <div
           className="absolute pointer-events-none"
           style={{ left: "-9999px", width: "640px", height: "390px" }}
